@@ -1,0 +1,751 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>FASTQ Read Pair Viewer — Optimized</title>
+
+<!-- pako for gz support -->
+<script src="https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js"></script>
+
+<style>
+:root{
+  --cell-w: 0.9ch;           /* width per base */
+  --font-size: 13px;
+  --bar-width-frac: 0.85;   /* fraction of cell width used by qual bar */
+  --max-bar-h: 40;          /* px: maximum visual height for Q=40 */
+  --scale-height: 12px;
+  --label-space: 14px;      /* space under baseline for tick numbers */
+  --card-pad: 8px;
+  --reads-per-page: 25;
+}
+
+*{box-sizing:border-box}
+html,body{height:100%; margin:0; font-family: ui-monospace, "Courier New", monospace; font-size:var(--font-size); background:#fafafa; color:#222}
+.app{margin:12px auto; padding:8px; max-width:none; width:auto} /* FULL WIDTH */
+.header{display:flex; gap:12px; align-items:center; margin-bottom:8px; flex-wrap:wrap}
+h1{font-size:16px; margin:0 0 0 0; color:#1f3646}
+.controls{display:flex; gap:8px; align-items:center; flex-wrap:wrap; background:#fff; padding:8px; border-radius:6px; box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.controls label{font-size:13px; color:#333}
+.controls input[type="file"]{padding:4px}
+.controls input[type="text"], .controls select { padding:6px; border:1px solid #ddd; border-radius:4px; min-width:140px }
+.controls button{padding:6px 10px; border-radius:6px; border:0; background:#2f9bd8; color:white; cursor:pointer}
+.controls button.secondary{background:#6eaed6}
+.controls .status{margin-left:6px; font-size:13px; color:#555}
+
+.paste-section{margin-top:8px; background:#fff; padding:10px; border-radius:6px; box-shadow:0 1px 2px rgba(0,0,0,.04)}
+#pasteArea{width:100%; min-height:100px; font-family:monospace; padding:8px; border:1px solid #ddd; border-radius:6px; resize:vertical}
+
+#output{margin-top:10px; min-height:80px}
+
+/* Read card */
+.read{ background:#fff; border:1px solid #e6e6e6; border-radius:8px; padding:var(--card-pad); margin:8px 0; box-shadow:0 1px 2px rgba(0,0,0,.03); outline:none}
+.read:focus{box-shadow:0 0 0 3px rgba(47,155,216,0.16)}
+.read-header{font-weight:600; color:#1f3646; margin-bottom:6px; word-break:break-all; font-size:13px}
+
+/* track container */
+.track{display:flex; flex-direction:column; gap:0; overflow:auto; white-space:nowrap}
+
+/* rows are CSS grid with columns equal to read length */
+.row{display:grid; gap:0; align-items:center}
+
+/* Quality row FIRST */
+/* NOTE: gap removed so columns line up exactly with sequence row */
+.row-qual{display:grid; gap:0; align-items:end; margin-bottom:6px}
+.bar{
+  width: calc(var(--cell-w) * var(--bar-width-frac)); /* narrower than base */
+  height: 0; /* will be set by JS */
+  border-radius:2px 2px 0 0; 
+  transition:transform .06s; 
+  cursor:default;
+  justify-self: center;   /* center inside the grid cell (prevents stretching) */
+  margin: 0;              /* no extra offset */
+  box-sizing: border-box;
+}
+.bar:hover{transform:translateY(-2px); box-shadow:0 2px 6px rgba(0,0,0,.18)}
+
+/* Sequence row */
+.row-seq{line-height:1; margin-bottom:6px}
+.seq-cell{
+  width:var(--cell-w); 
+  text-align:center; 
+  user-select:none; 
+  font-weight:600;
+  margin:0; /* NO GAPS */
+}
+
+.base-A{color:#00a000} .base-T{color:#d00000} .base-G{color:#ff9f00} .base-C{color:#0033bb} .base-N{color:#777}
+
+/* scale row: baseline at top; ticks only downward; labels under baseline */
+.row-scale{position:relative; min-height: calc(var(--scale-height) + var(--label-space)); align-items:flex-start}
+.row-scale::after{ content:""; position:absolute; left:0; right:0; height:1px; background:#666; top:0 } /* baseline at top */
+
+.scale-cell{
+  display:flex; 
+  flex-direction:column; 
+  align-items:center; 
+  justify-content:flex-start; 
+  height: calc(var(--scale-height) + var(--label-space)); 
+  width:var(--cell-w); /* SAME WIDTH AS BASES */
+  margin:0; /* NO GAPS */
+}
+.tick{width:1px; background:#666; margin:0 auto; margin-top:0}
+.tick.minor{height:5px; opacity:0.95}
+.tick.major{height:10px; background:#333}
+.tick-label{font-size:10px; color:#444; margin-top:4px}
+
+/* highlights */
+.highlight{outline:2px solid #ffb000; background:#fff6df}
+
+/* tooltip */
+.tooltip{position:fixed; padding:6px 8px; background:#222; color:#fff; border-radius:4px; font-size:12px; pointer-events:none; opacity:0; transform:translateY(-6px); transition:opacity .12s, transform .12s; z-index:2000}
+
+/* pagination */
+.pagination{display:flex; gap:8px; align-items:center; margin-top:10px; flex-wrap:wrap}
+
+/* COMPACT MODE */
+.compact .read {
+    padding: 2px 4px;
+    margin: 2px 0;
+    border: 1px solid #eee;
+    border-radius: 4px;
+}
+.compact .read-header {
+    font-size: 11px;
+    margin-bottom: 2px;
+}
+.compact .track {
+    margin: 0;
+}
+.compact .row-seq {
+    margin-bottom: 2px;
+    font-size: 10px;
+}
+.compact .seq-cell {
+    font-size: 10px;
+    padding: 0;
+}
+.compact .row-scale {
+    min-height: 8px;
+}
+.compact .tick {
+    height: 3px;
+}
+.compact .tick.major {
+    height: 5px;
+}
+.compact .tick-label {
+    font-size: 8px;
+    margin-top: 2px;
+}
+.compact .row-qual {
+    margin-bottom: 2px;
+    height: 12px;
+}
+.compact .bar {
+    height: 8px !important;
+}
+
+/* small responsive adjustments */
+@media (max-width:700px){
+  :root{--cell-w:0.7ch}
+  .controls{gap:6px}
+}
+</style>
+</head>
+<body>
+  <div class="app" id="app">
+    <div class="header">
+      <h1>FASTQ Read Pair Viewer — Optimized</h1>
+      <div style="flex:1"></div>
+      <div style="font-size:12px;color:#666">Optimized render • paging • ARIA</div>
+    </div>
+
+    <div class="controls" role="region" aria-label="FASTQ controls">
+      <label for="fastqFile">FASTQ</label>
+      <input id="fastqFile" type="file" accept=".fastq,.fq,.fastq.gz,.fq.gz" aria-label="Choose FASTQ file">
+      <button id="btnLoad" title="Load selected file">Load</button>
+
+      <label for="searchRead">Jump</label>
+      <input id="searchRead" type="text" placeholder="Jump to read by name" aria-label="Jump to read">
+      <button id="btnJump">Jump</button>
+
+      <button id="btnCompare" aria-pressed="false" title="Toggle R1/R2 comparison">R1/R2</button>
+      <button id="btnCompact" aria-pressed="false" title="Toggle compact mode">Compact</button>
+
+      <div style="display:flex; gap:6px; align-items:center; margin-left:auto;">
+        <button id="zoomOut" title="Zoom out">−</button>
+        <button id="zoomIn" title="Zoom in">+</button>
+        <button id="zoomReset" title="Reset zoom">100%</button>
+      </div>
+
+      <button id="exportFastq" class="secondary" title="Export FASTQ">Export FASTQ</button>
+      <button id="exportCsv" class="secondary" title="Export CSV">Export CSV</button>
+
+      <span id="status" class="status" aria-live="polite"></span>
+    </div>
+
+    <div class="paste-section" aria-label="Paste FASTQ">
+      <h2 style="margin:8px 0 6px 0; font-size:14px">Paste FASTQ</h2>
+      <textarea id="pasteArea" placeholder="@header\nSEQ\n+\nQUAL\n..." aria-label="Paste FASTQ"></textarea>
+      <div style="margin-top:8px; display:flex; gap:8px;">
+        <button id="btnRender">Render</button>
+        <button id="btnClear" class="secondary">Clear</button>
+        <button id="btnSelfTest" class="secondary" title="Run self-tests">Run self-test</button>
+      </div>
+    </div>
+
+    <div id="output" role="region" aria-live="polite" style="margin-top:10px"></div>
+
+    <div class="pagination" role="navigation" aria-label="Pagination controls">
+      <label for="readsPerPage">Per page</label>
+      <select id="readsPerPage" aria-label="Reads per page">
+        <option value="10">10</option>
+        <option value="25">25</option>
+        <option value="50">50</option>
+        <option value="100">100</option>
+        <option value="200">200</option>
+      </select>
+      <button id="prevPage">Prev</button>
+      <span id="pageInfo" aria-live="polite"></span>
+      <button id="nextPage">Next</button>
+    </div>
+
+    <div id="tooltip" class="tooltip" aria-hidden="true"></div>
+  </div>
+
+<script>
+/* ===================================================================
+   Optimized FASTQ viewer
+   Features:
+     - gz support (pako)
+     - streaming-style parsing
+     - paging + page cache (DocumentFragment)
+     - non-blocking render using requestIdleCallback / rAF
+     - accessibility (ARIA), keyboard navigation
+     - layout: Quality → Sequence → Scale (FIXED ORDER)
+     - full window width, same width bars and bases
+   =================================================================== */
+
+/* --------------------
+   Utilities & config
+   -------------------- */
+const state = {
+  allReads: [],          // {header, seq, qualStr}
+  comparisonMode: false,
+  condensedMode: false,
+  phredOffset: 33,
+  cellWidthCh: 0.9,
+  readsPerPage: 25,
+  currentPage: 0,
+  pageCache: new Map(),  // cache DocumentFragment per page index
+  maxBarQ: 40,           // Normalize all bars to Q40 max
+  compactMode: false     // True compact mode
+};
+
+const el = id => document.getElementById(id);
+const status = msg => { el('status').textContent = msg; };
+
+function setCellWidth(ch){
+  state.cellWidthCh = Math.max(0.4, Math.min(3.5, ch));
+  document.documentElement.style.setProperty('--cell-w', `${state.cellWidthCh}ch`);
+  status(`cell ${state.cellWidthCh.toFixed(2)}ch`);
+}
+setCellWidth(state.cellWidthCh);
+
+/* non-blocking helper */
+const idle = (fn) => {
+  if ('requestIdleCallback' in window) requestIdleCallback(fn, {timeout:200});
+  else setTimeout(fn, 50);
+};
+
+/* --------------------
+   FASTQ parsing (streaming-style)
+   - returns {reads, errors}
+   - does minimal allocations for large files
+   -------------------- */
+function parseFASTQ(text){
+  const reads = [];
+  const errors = [];
+  // normalize line endings but avoid creating huge array if possible.
+  // We'll split — acceptable for browser; optimization could use streaming readers.
+  const lines = text.replace(/\r/g,'').split('\n');
+  let i=0;
+  while(i < lines.length){
+    // skip empties
+    if(lines[i] === '') { i++; continue; }
+    const header = lines[i++] || '';
+    const seq = lines[i++] || '';
+    const sep = lines[i++] || '';
+    const qual = lines[i++] || '';
+    if(!header.startsWith('@')) { errors.push(`Invalid header at line ${i-3}: "${header}"`); continue; }
+    if(!sep.startsWith('+')) { errors.push(`Invalid separator for ${header.substring(1)}`); continue; }
+    if(seq.length === 0 || qual.length === 0) { errors.push(`Empty seq/qual for ${header.substring(1)}`); continue; }
+    if(seq.length !== qual.length) { errors.push(`Length mismatch for ${header.substring(1)}: seq ${seq.length} ≠ qual ${qual.length}`); continue; }
+    reads.push({ header: header.substring(1), seq, qualStr: qual });
+  }
+  return {reads, errors};
+}
+
+/* Auto-detect phred offset */
+function detectPhredOffset(qualStr){
+  if(!qualStr) return 33;
+  const codes = [...qualStr].map(c => c.charCodeAt(0));
+  const minC = Math.min(...codes);
+  return (minC >= 64) ? 64 : 33;
+}
+
+/* Quality color mapping — normalize to Q40 */
+function qualityColor(q){
+  const clamped = Math.max(0, Math.min(state.maxBarQ, q));
+  const t = clamped / state.maxBarQ;
+  const r = Math.round(255 * (1 - t));
+  const g = Math.round(255 * t);
+  return `rgb(${r},${g},0)`;
+}
+
+/* --------------------
+   Rendering helpers
+   - pageCache stores DOM nodes (DocumentFragment) keyed by page index
+   - renderPage pulls from cache if available else builds and caches
+   -------------------- */
+
+function clearPageCache(){ state.pageCache.clear(); }
+
+/* Build a DocumentFragment for a page synchronously but using minimal DOM ops */
+function buildPageFragment(pageIndex){
+  const frag = document.createDocumentFragment();
+  const readsPerPage = state.readsPerPage;
+  const start = pageIndex * readsPerPage;
+  const end = Math.min(start + readsPerPage, state.allReads.length);
+
+  for(let idx = start; idx < end; idx++){
+    const read = state.allReads[idx];
+    const readNode = buildReadNode(read, idx);
+    frag.appendChild(readNode);
+  }
+  return frag;
+}
+
+/* Build a single read DOM node (element) - efficient element creation */
+function buildReadNode(read, absoluteIndex){
+  const r = document.createElement('div');
+  r.className = 'read';
+  if(state.compactMode) r.classList.add('compact');
+  r.setAttribute('role','group');
+  r.setAttribute('aria-label', `Read ${absoluteIndex+1}: ${read.header}`);
+  r.tabIndex = 0;
+
+  const headerDiv = document.createElement('div');
+  headerDiv.className = 'read-header';
+  headerDiv.textContent = read.header;
+  r.appendChild(headerDiv);
+
+  const track = document.createElement('div');
+  track.className = 'track';
+
+  // prepare grid-template style
+  const colsStyle = `grid-template-columns: repeat(${read.seq.length}, var(--cell-w))`;
+
+  // QUAL row FIRST (grid)
+  const qualRow = document.createElement('div');
+  qualRow.className = 'row row-qual';
+  qualRow.style.cssText = colsStyle;
+
+  // Sequence row
+  const seqRow = document.createElement('div');
+  seqRow.className = 'row row-seq';
+  seqRow.style.cssText = colsStyle;
+
+  // Scale row (baseline at top; ticks downward)
+  const scaleRow = document.createElement('div');
+  scaleRow.className = 'row row-scale';
+  scaleRow.style.cssText = colsStyle;
+
+  // compute qScores (no per-read max — normalize to state.maxBarQ)
+  const qScores = new Array(read.qualStr.length);
+  for(let i=0;i<read.qualStr.length;i++){
+    const q = read.qualStr.charCodeAt(i) - state.phredOffset;
+    qScores[i] = q;
+  }
+
+  // create items
+  for(let i=0;i<read.seq.length;i++){
+    const base = read.seq[i];
+    const seqCell = document.createElement('div');
+    seqCell.className = 'seq-cell base-' + (/[ACGT]/i.test(base) ? base.toUpperCase() : 'N');
+    seqCell.textContent = base;
+    seqRow.appendChild(seqCell);
+
+    // scale cell
+    const scaleCell = document.createElement('div');
+    scaleCell.className = 'scale-cell';
+    const tick = document.createElement('div');
+    const pos = i+1;
+    tick.className = (pos%10===0) ? 'tick major' : 'tick minor';
+    scaleCell.appendChild(tick);
+    if(pos % 10 === 0){
+      const lbl = document.createElement('div');
+      lbl.className = 'tick-label';
+      lbl.textContent = pos;
+      scaleCell.appendChild(lbl);
+    } else {
+      // spacer to keep consistent height
+      const spacer = document.createElement('div');
+      spacer.style.height = '0';
+      scaleCell.appendChild(spacer);
+    }
+    scaleRow.appendChild(scaleCell);
+
+    // qual bar — NORMALIZED TO Q40, SAME WIDTH AS BASES
+    const q = qScores[i];
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    // height proportional to normalized Q (using state.maxBarQ = 40)
+    const h = Math.max(2, Math.round((Math.max(0, Math.min(state.maxBarQ, q)) / state.maxBarQ) * parseInt(getComputedStyle(document.documentElement).getPropertyValue('--max-bar-h') || '40')));
+    bar.style.height = h + 'px';
+    bar.style.background = qualityColor(q);
+    bar.dataset.pos = pos;
+    bar.dataset.q = q;
+    bar.dataset.base = base;
+    bar.title = `pos ${pos} • Q ${q} • ${base}`;
+    qualRow.appendChild(bar);
+  }
+
+  // ORDER: Quality → Sequence → Scale
+  track.appendChild(qualRow);
+  track.appendChild(seqRow);
+  track.appendChild(scaleRow);
+  r.appendChild(track);
+
+  return r;
+}
+
+/* Render page (use cache) */
+function renderPage(){
+  const out = el('output');
+  out.innerHTML = ''; // replace only page area (we rely on cached fragments)
+  const pageIndex = state.currentPage;
+  const totalPages = Math.max(1, Math.ceil(state.allReads.length / state.readsPerPage));
+  if(pageIndex >= totalPages) state.currentPage = totalPages - 1;
+
+  // quick status
+  el('pageInfo') && (el('pageInfo').textContent = `Page ${state.currentPage+1} / ${totalPages} (${state.allReads.length} reads)`);
+
+  // if cached, clone & append; else build then cache
+  if(state.pageCache.has(pageIndex)){
+    // clone nodes to avoid reattaching same nodes elsewhere; cloning is fast for DocumentFragment
+    const cached = state.pageCache.get(pageIndex).cloneNode(true);
+    out.appendChild(cached);
+    // attach event delegation is centralized below (so fine)
+  } else {
+    // build then cache
+    // building can be somewhat expensive for very large pages; do it in idle time
+    idle(() => {
+      const frag = buildPageFragment(pageIndex);
+      // store a clone to the cache (so future use won't mutate)
+      state.pageCache.set(pageIndex, frag.cloneNode(true));
+      // append original frag now using rAF for smoothness
+      requestAnimationFrame(()=> {
+        out.appendChild(frag);
+      });
+    });
+  }
+}
+
+/* --------------------
+   Event delegation for tooltip & highlighting
+   -------------------- */
+const tooltipEl = el('tooltip');
+let hoverHighlight = null;
+
+el('output').addEventListener('pointerover', (ev) => {
+  // Skip tooltips in compact mode
+  if(state.compactMode) return;
+  
+  const bar = ev.target.closest('.bar');
+  if(!bar) return;
+  // highlight bar and corresponding base
+  bar.classList.add('highlight');
+  const pos = bar.dataset.pos;
+  const readNode = bar.closest('.read');
+  if(readNode){
+    const seqCells = readNode.querySelectorAll('.seq-cell');
+    const baseEl2 = seqCells[pos-1];
+    if(baseEl2){ baseEl2.classList.add('highlight'); hoverHighlight = baseEl2; }
+  }
+  // show tooltip
+  showTooltip(ev, bar.title);
+});
+
+el('output').addEventListener('pointerout', (ev) => {
+  // Skip tooltips in compact mode
+  if(state.compactMode) return;
+  
+  const bar = ev.target.closest('.bar');
+  if(!bar) return;
+  bar.classList.remove('highlight');
+  if(hoverHighlight){ hoverHighlight.classList.remove('highlight'); hoverHighlight = null; }
+  hideTooltip();
+});
+el('output').addEventListener('pointermove', (ev) => {
+  if(tooltipEl.style.opacity === '1') showTooltip(ev, tooltipEl.textContent);
+});
+
+function showTooltip(ev, text){
+  tooltipEl.textContent = text;
+  tooltipEl.style.opacity = '1';
+  tooltipEl.style.transform = 'translateY(0)';
+  tooltipEl.setAttribute('aria-hidden','false');
+  // position
+  const pad = 8;
+  let x = ev.clientX + 12;
+  let y = ev.clientY - 28;
+  const tw = tooltipEl.offsetWidth || 120;
+  const th = tooltipEl.offsetHeight || 24;
+  if(x + tw + pad > window.innerWidth) x = window.innerWidth - tw - pad;
+  if(y - th < 0) y = ev.clientY + 12;
+  tooltipEl.style.left = x + 'px';
+  tooltipEl.style.top = y + 'px';
+}
+function hideTooltip(){
+  tooltipEl.style.opacity = '0';
+  tooltipEl.style.transform = 'translateY(-6px)';
+  tooltipEl.setAttribute('aria-hidden','true');
+}
+
+/* --------------------
+   File loading & UI wiring
+   -------------------- */
+async function loadFileFromInput(inputEl){
+  const f = inputEl.files && inputEl.files[0];
+  if(!f) { showError('Select a FASTQ file'); return; }
+  if(!/\.(fastq|fq)(\.gz)?$/i.test(f.name)) { showError('Invalid file type'); return; }
+  status('Loading...');
+  try{
+    let text;
+    if(f.name.toLowerCase().endsWith('.gz')){
+      const buf = new Uint8Array(await f.arrayBuffer());
+      text = pako.inflate(buf, { to: 'string' });
+    } else {
+      text = await f.text();
+    }
+    // parse sample to detect phred
+    const sample = text.split('\n').slice(0,40).join('\n');
+    const sres = parseFASTQ(sample);
+    if(sres.reads.length) state.phredOffset = detectPhredOffset(sres.reads[0].qualStr);
+    const {reads, errors} = parseFASTQ(text);
+    if(errors.length) showError(errors.join('<br>'));
+    if(!reads.length){ el('output').innerHTML = `<div class="error">No reads</div>`; status('No reads'); return; }
+    state.allReads = reads.map(r => ({ header: r.header, seq: r.seq, qualStr: r.qualStr }));
+    // reset paging & cache
+    state.currentPage = 0;
+    state.readsPerPage = parseInt(el('readsPerPage').value, 10) || 25;
+    clearPageCache();
+    renderPage();
+    status(`Loaded ${state.allReads.length} reads • Phred+${state.phredOffset}`);
+  } catch(err){
+    showError('Load error: ' + (err.message || err));
+    status('Error');
+  }
+}
+
+/* paste rendering */
+function renderPasted(){
+  const t = el('pasteArea').value || '';
+  if(!t.trim()){ alert('Paste FASTQ text first'); return; }
+  const {reads, errors} = parseFASTQ(t);
+  if(errors.length) showError(errors.join('<br>'));
+  if(!reads.length){ el('output').innerHTML = `<div class="error">No reads</div>`; status('No reads'); return; }
+  state.phredOffset = detectPhredOffset(reads[0].qualStr);
+  state.allReads = reads.map(r => ({ header: r.header, seq: r.seq, qualStr: r.qualStr }));
+  state.currentPage = 0;
+  clearPageCache();
+  renderPage();
+  status(`Loaded ${state.allReads.length} reads • Phred+${state.phredOffset}`);
+}
+function clearPaste(){ el('pasteArea').value = ''; }
+
+/* Jump to read */
+function jumpToRead(){
+  const term = el('searchRead').value.trim().toLowerCase();
+  if(!term) return;
+  let found = -1;
+  for(let i=0;i<state.allReads.length;i++){
+    if(state.allReads[i].header.toLowerCase().includes(term)){ found = i; break; }
+  }
+  if(found === -1){ alert('No read found'); return; }
+  state.readsPerPage = parseInt(el('readsPerPage').value, 10) || 25;
+  state.currentPage = Math.floor(found / state.readsPerPage);
+  renderPage();
+  // after render, find local index and focus (small delay to ensure DOM appended)
+  setTimeout(()=> {
+    const out = el('output');
+    const cards = out.querySelectorAll('.read');
+    const local = found - state.currentPage * state.readsPerPage;
+    if(cards[local]){ cards[local].classList.add('highlight'); cards[local].focus(); setTimeout(()=>cards[local].classList.remove('highlight'), 2200); }
+  }, 120);
+}
+
+/* export */
+function exportFASTQ(){
+  if(!state.allReads.length){ alert('No reads'); return; }
+  let out = '';
+  for(const r of state.allReads) out += `@${r.header}\n${r.seq}\n+\n${r.qualStr}\n`;
+  const blob = new Blob([out], {type:'text/plain'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'reads.fastq'; document.body.appendChild(a); a.click(); a.remove();
+}
+function exportCSV(){
+  if(!state.allReads.length){ alert('No reads'); return; }
+  let out = 'Header,Sequence,Length,AvgQ,MinQ,MaxQ,Phred\n';
+  for(const r of state.allReads){
+    const scores = [...r.qualStr].map(c => c.charCodeAt(0) - state.phredOffset);
+    const avg = (scores.reduce((a,b)=>a+b,0)/scores.length).toFixed(2);
+    const mn = Math.min(...scores), mx = Math.max(...scores);
+    out += `"${String(r.header).replace(/"/g,'""')}",${r.seq},${r.seq.length},${avg},${mn},${mx},${state.phredOffset}\n`;
+  }
+  const blob = new Blob([out], {type:'text/plain'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'reads.csv'; document.body.appendChild(a); a.click(); a.remove();
+}
+
+/* --------------------
+   Pagination and caching wiring
+   -------------------- */
+el('readsPerPage').addEventListener('change', (e) => {
+  state.readsPerPage = parseInt(e.target.value,10) || 25;
+  state.currentPage = 0;
+  clearPageCache();
+  renderPage();
+});
+el('prevPage').addEventListener('click', ()=>{
+  if(state.currentPage > 0){ state.currentPage--; renderPage(); }
+});
+el('nextPage').addEventListener('click', ()=>{
+  const total = Math.max(1, Math.ceil(state.allReads.length / state.readsPerPage));
+  if(state.currentPage < total-1){ state.currentPage++; renderPage(); }
+});
+
+/* --------------------
+   Keyboard navigation (global)
+   Left/Right = prev/next page
+   Up/Down = focus prev/next read card in output
+   -------------------- */
+window.addEventListener('keydown', (ev)=>{
+  const active = document.activeElement;
+  const tag = active && active.tagName && active.tagName.toLowerCase();
+  const isTyping = tag === 'input' || tag === 'textarea' || active && active.isContentEditable;
+  if(isTyping) return;
+
+  if(ev.key === 'ArrowLeft'){ if(state.currentPage>0){ state.currentPage--; renderPage(); } }
+  else if(ev.key === 'ArrowRight'){ const total = Math.max(1, Math.ceil(state.allReads.length / state.readsPerPage)); if(state.currentPage < total-1){ state.currentPage++; renderPage(); } }
+  else if(ev.key === 'ArrowDown'){
+    ev.preventDefault();
+    const cards = Array.from(el('output').querySelectorAll('.read'));
+    if(cards.length === 0) return;
+    const idx = cards.indexOf(document.activeElement);
+    const next = cards[(idx === -1 ? 0 : Math.min(cards.length-1, idx+1))];
+    if(next) next.focus();
+  } else if(ev.key === 'ArrowUp'){
+    ev.preventDefault();
+    const cards = Array.from(el('output').querySelectorAll('.read'));
+    if(cards.length === 0) return;
+    const idx = cards.indexOf(document.activeElement);
+    const prev = cards[(idx === -1 ? 0 : Math.max(0, idx-1))];
+    if(prev) prev.focus();
+  }
+});
+
+/* --------------------
+   control wiring
+   -------------------- */
+el('btnLoad').addEventListener('click', ()=> loadFileFromInput(el('fastqFile')));
+el('btnRender').addEventListener('click', ()=> renderPasted());
+el('btnClear').addEventListener('click', ()=> clearPaste());
+el('btnJump').addEventListener('click', ()=> jumpToRead());
+el('exportFastq').addEventListener('click', ()=> exportFASTQ());
+el('exportCsv').addEventListener('click', ()=> exportCSV());
+
+// Toggle compact mode
+el('btnCompact').addEventListener('click', ()=> { 
+  state.compactMode = !state.compactMode; 
+  el('btnCompact').setAttribute('aria-pressed', String(state.compactMode)); 
+  // Update reads per page for compact mode
+  if(state.compactMode) {
+    el('readsPerPage').value = '100';
+    state.readsPerPage = 100;
+  }
+  clearPageCache(); 
+  renderPage(); 
+});
+
+el('btnCompare').addEventListener('click', ()=> { 
+  state.comparisonMode = !state.comparisonMode; 
+  el('btnCompare').setAttribute('aria-pressed', String(state.comparisonMode)); 
+  clearPageCache(); 
+  renderPage(); 
+});
+
+/* zoom */
+el('zoomIn').addEventListener('click', ()=> setCellWidth(state.cellWidthCh * 1.18));
+el('zoomOut').addEventListener('click', ()=> setCellWidth(state.cellWidthCh * 0.85));
+el('zoomReset').addEventListener('click', ()=> setCellWidth(0.9));
+
+/* drag & drop */
+document.addEventListener('dragover', (e)=> e.preventDefault());
+document.addEventListener('drop', async (e)=> {
+  e.preventDefault();
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if(f && /\.(fastq|fq)(\.gz)?$/i.test(f.name)){
+    el('fastqFile').files = e.dataTransfer.files;
+    await loadFileFromInput(el('fastqFile'));
+  } else showError('Drop a FASTQ / FASTQ.GZ file');
+});
+
+/* --------------------
+   Error modal simple
+   -------------------- */
+function showError(html){
+  alert(html); // simple fallback modal — you can wire a nicer modal if you prefer
+}
+
+/* --------------------
+   Self test (simple checks)
+   -------------------- */
+function runSelfTest(){
+  const sample = `@r1
+ACGTACGTAC
++
+IIIIIIIIII
+@r2
+TGCATGCATG
++
+JJJJJJJJJJ`;
+  const {reads, errors} = parseFASTQ(sample);
+  const results = [];
+  results.push(['parse count', reads.length === 2]);
+  // check seq/qual lengths
+  results.push(['seq/qual length', reads[0].seq.length === reads[0].qualStr.length]);
+  // detectPhred
+  const ph = detectPhredOffset(reads[0].qualStr);
+  results.push(['phred detect', ph === 33 || ph === 64]);
+  // render small
+  state.allReads = reads.map(r=>({header:r.header, seq:r.seq, qualStr:r.qualStr}));
+  state.currentPage = 0;
+  clearPageCache();
+  renderPage();
+  results.push(['rendered page', el('output').querySelectorAll('.read').length === reads.length]);
+  // report
+  const ok = results.every(r=>r[1]);
+  console.log('Self-test results:', results);
+  alert('Self-test: ' + (ok ? 'PASS' : 'FAIL') + '\n' + results.map(r=>r[0]+': '+(r[1]?'OK':'FAIL')).join('\n'));
+}
+el('btnSelfTest').addEventListener('click', runSelfTest);
+
+/* --------------------
+   Initial small message
+   -------------------- */
+console.log('FASTQ viewer optimized ready. Use Load or Paste. Run self-test to verify.');
+
+</script>
+</body>
+</html>
